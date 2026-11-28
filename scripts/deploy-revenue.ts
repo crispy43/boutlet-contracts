@@ -1,195 +1,248 @@
-/**
- * GIWA Sepolia — CurationVault + UUPS RevenueRouter deployment.
- *
- * Deployment order:
- *   1. CurationVault (router is intentionally unset)
- *   2. RevenueRouter implementation (immutable USDC + vault)
- *   3. RevenueRouterProxy + atomic RevenueRouter.initialize(...)
- *   4. CurationVault.initializeRouter(proxy) — one-time link
- *   5. Allow the facilitator through the proxy
- *   6. Start two-step ownership transfers to the configured multisigs
- *
- * Required env:
- *   TUSDC_ADDRESS
- *   CURATION_SIGNER_ADDRESS
- *   TREASURY_ADDRESS
- *   FACILITATOR_ADDRESS (or FACILITATOR_PRIVATE_KEY)
- *
- * Recommended multisig env:
- *   VAULT_OWNER_ADDRESS
- *   ROUTER_OWNER_ADDRESS
- *
- * Optional economic params (atomic USDC / seconds):
- *   MIN_STAKE_ATOMIC                 default 1_000_000 (1 USDC)
- *   MAX_STAKE_PER_POSITION_ATOMIC    default 100_000_000 (100 USDC)
- *   WITHDRAWAL_COOLDOWN_SECONDS      default 86400 (24 hours)
- */
+import assert from 'node:assert/strict';
 
 import { network } from 'hardhat';
-import { type Address, encodeFunctionData, type Hex } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import {
+  type Address,
+  encodeFunctionData,
+  getAddress,
+  type Hex,
+  isAddress,
+  parseAbi,
+  zeroAddress,
+} from 'viem';
 
-const { viem, networkName } = await network.create();
-const [deployer] = await viem.getWalletClients();
-const publicClient = await viem.getPublicClient();
-const deployerAddress = deployer.account.address;
+const GIWA_SEPOLIA_CHAIN_ID = 91342;
+const SECONDS_PER_DAY = 86_400n;
+const MAX_UINT128 = (1n << 128n) - 1n;
 
-const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as Address;
-const ZERO_KEY =
-  '0x0000000000000000000000000000000000000000000000000000000000000000' as Hex;
-
-function requiredAddress(name: string): Address {
-  const value = process.env[name] as Address | undefined;
-  if (!value || value.toLowerCase() === ZERO_ADDRESS) {
-    throw new Error(`${name} must be set to a non-zero address`);
-  }
-  return value;
+function addressEnv(name: string, fallback?: Address): Address {
+  const value = process.env[name]?.trim() || fallback;
+  if (!value || !isAddress(value) || value.toLowerCase() === zeroAddress)
+    throw new Error(`${name} must be a valid non-zero address`);
+  return getAddress(value);
 }
 
-function bigintEnv(name: string, fallback: string): bigint {
-  const value = process.env[name] ?? fallback;
+function integerEnv(name: string, fallback: bigint) {
+  const value = process.env[name]?.trim();
+  if (!value) return fallback;
   if (!/^\d+$/.test(value)) throw new Error(`${name} must be an unsigned integer`);
   return BigInt(value);
 }
 
-function resolveFacilitatorAddress(): Address {
-  const explicit = process.env.FACILITATOR_ADDRESS as Address | undefined;
-  if (explicit && explicit.toLowerCase() !== ZERO_ADDRESS) return explicit;
+const { viem, networkName, networkConfig } = await network.create();
+const simulated = networkName === 'hardhatOp' && networkConfig.type === 'edr-simulated';
+if (!simulated && (networkName !== 'giwaSepolia' || networkConfig.type !== 'http'))
+  throw new Error('Choose giwaSepolia for deployment or hardhatOp for local simulation');
 
-  const privateKey = process.env.FACILITATOR_PRIVATE_KEY as Hex | undefined;
-  if (!privateKey || privateKey === ZERO_KEY) {
-    throw new Error('FACILITATOR_ADDRESS or FACILITATOR_PRIVATE_KEY must be set');
-  }
-  return privateKeyToAccount(privateKey).address;
-}
+const publicClient = await viem.getPublicClient();
+const chainId = await publicClient.getChainId();
+if (!simulated && chainId !== GIWA_SEPOLIA_CHAIN_ID)
+  throw new Error(
+    `Expected GIWA Sepolia chain ID ${GIWA_SEPOLIA_CHAIN_ID}, received ${chainId}`,
+  );
 
-async function writeAndWait(hashPromise: Promise<Hex>, label: string) {
-  const hash = await hashPromise;
+const [deployer, localSigner, localTreasury, localFacilitator] =
+  await viem.getWalletClients();
+if (!deployer) throw new Error('A deployer account is required');
+const deployerAddress = getAddress(deployer.account.address);
+
+const curationSigner = addressEnv(
+  'CURATION_SIGNER_ADDRESS',
+  simulated ? localSigner?.account.address : undefined,
+);
+const treasury = addressEnv(
+  'TREASURY_ADDRESS',
+  simulated ? localTreasury?.account.address : undefined,
+);
+const facilitator = addressEnv(
+  'FACILITATOR_ADDRESS',
+  simulated ? localFacilitator?.account.address : undefined,
+);
+const vaultOwner = addressEnv('VAULT_OWNER_ADDRESS', deployerAddress);
+const routerOwner = addressEnv('ROUTER_OWNER_ADDRESS', deployerAddress);
+const escrowOwner = addressEnv('ESCROW_OWNER_ADDRESS', deployerAddress);
+
+const minStake = integerEnv('MIN_STAKE_ATOMIC', 1_000_000n);
+const maxStake = integerEnv('MAX_STAKE_PER_POSITION_ATOMIC', 100_000_000n);
+const cooldown = integerEnv('WITHDRAWAL_COOLDOWN_SECONDS', SECONDS_PER_DAY);
+if (minStake === 0n || minStake > maxStake || maxStake > MAX_UINT128)
+  throw new Error('Stake bounds must satisfy 0 < minimum <= maximum <= uint128 max');
+if (cooldown < 3_600n || cooldown > 30n * SECONDS_PER_DAY)
+  throw new Error('Withdrawal cooldown must be between 1 hour and 30 days');
+
+console.log(`Network: ${networkName} (${chainId})`);
+// 로컬 배포 경로에서도 실제 운영 계약과 같은 연결 순서를 검증한다.
+const token = simulated
+  ? (await viem.deployContract('MockPaymentAsset', ['Mock USD Coin', 'mUSDC', 6])).address
+  : addressEnv('TUSDC_ADDRESS');
+const code = await publicClient.getCode({ address: token });
+if (!code || code === '0x')
+  throw new Error('TUSDC_ADDRESS must point to a token contract');
+const decimals = await publicClient.readContract({
+  address: token,
+  abi: parseAbi(['function decimals() view returns (uint8)']),
+  functionName: 'decimals',
+});
+assert.equal(decimals, 6, 'The deployment expects a six-decimal test USDC token');
+
+async function writeAndWait(transaction: Promise<Hex>, label: string) {
+  const hash = await transaction;
   const receipt = await publicClient.waitForTransactionReceipt({ hash });
   if (receipt.status !== 'success') throw new Error(`${label} reverted: ${hash}`);
-  console.log(`  ✓ ${label} (${hash.slice(0, 10)}…)`);
-  return receipt;
+  console.log(`${label}: ${hash}`);
 }
 
-const usdcAddress = requiredAddress('TUSDC_ADDRESS');
-const curationSigner = requiredAddress('CURATION_SIGNER_ADDRESS');
-const treasury = requiredAddress('TREASURY_ADDRESS');
-const facilitatorAddress = resolveFacilitatorAddress();
-
-const usdcCode = await publicClient.getCode({ address: usdcAddress });
-if (!usdcCode || usdcCode === '0x') {
-  throw new Error(
-    [
-      `TUSDC_ADDRESS has no contract code on network "${networkName}": ${usdcAddress}`,
-      'For local deployment, keep `yarn contracts:node:local` running,',
-      'run `yarn contracts:deploy:usdc:local`, update TUSDC_ADDRESS, and retry.',
-    ].join('\n'),
-  );
-}
-
-const finalVaultOwner = (process.env.VAULT_OWNER_ADDRESS ?? deployerAddress) as Address;
-const finalRouterOwner = (process.env.ROUTER_OWNER_ADDRESS ?? deployerAddress) as Address;
-
-const minStake = bigintEnv('MIN_STAKE_ATOMIC', '1000000');
-const maxStakePerPosition = bigintEnv('MAX_STAKE_PER_POSITION_ATOMIC', '100000000');
-const withdrawalCooldown = bigintEnv('WITHDRAWAL_COOLDOWN_SECONDS', '86400');
-
-// Deploy with the deployer as temporary owner so all one-time wiring is atomic
-// within this script. Ownership transfer to multisigs starts after verification.
-const vault = await viem.deployContract('CurationVault', [
-  usdcAddress,
+// 새 계약은 배포자가 연결을 완료한 뒤 필요에 따라 차기 소유자에게 넘긴다.
+const vault = await viem.deployContract('CurationVaultV3', [
   curationSigner,
   deployerAddress,
-  minStake,
-  maxStakePerPosition,
-  withdrawalCooldown,
+  cooldown,
 ]);
-console.log('CurationVault:', vault.address);
+console.log(`CurationVaultV3: ${vault.address}`);
 
-const routerImplementation = await viem.deployContract('RevenueRouter', [
-  usdcAddress,
+const implementation = await viem.deployContract('RevenueRouterV2', [
+  token,
   vault.address,
 ]);
-console.log('RevenueRouter implementation:', routerImplementation.address);
-
-const initializationData = encodeFunctionData({
-  abi: routerImplementation.abi,
-  functionName: 'initialize',
-  args: [treasury, deployerAddress],
-});
-const routerProxy = await viem.deployContract('RevenueRouterProxy', [
-  routerImplementation.address,
-  initializationData,
+console.log(`RevenueRouterV2: ${implementation.address}`);
+const proxy = await viem.deployContract('RevenueRouterProxy', [
+  implementation.address,
+  encodeFunctionData({
+    abi: implementation.abi,
+    functionName: 'initialize',
+    args: [treasury, deployerAddress],
+  }),
 ]);
-const router = await viem.getContractAt('RevenueRouter', routerProxy.address);
-console.log('RevenueRouter proxy:', router.address);
+const router = await viem.getContractAt('RevenueRouterV2', proxy.address);
+console.log(`RevenueRouterProxy: ${router.address}`);
 
 await writeAndWait(
-  vault.write.initializeRouter([router.address]),
-  'vault.initializeRouter',
+  vault.write.setStakeAsset([token, true, minStake, maxStake]),
+  'vault.setStakeAsset',
 );
+await writeAndWait(vault.write.setPaymentAsset([token, true]), 'vault.setPaymentAsset');
+await writeAndWait(vault.write.setRouter([router.address, true]), 'vault.setRouter');
 await writeAndWait(
-  router.write.setFacilitator([facilitatorAddress, true]),
+  router.write.setFacilitator([facilitator, true]),
   'router.setFacilitator',
 );
 
-await new Promise((resolve) => setTimeout(resolve, 10000));
+const escrow = await viem.deployContract('ServiceEscrow', [
+  token,
+  router.address,
+  deployerAddress,
+]);
+console.log(`ServiceEscrow: ${escrow.address}`);
+// 서비스 대금은 운영 역할과 환불 흐름을 별도로 검토한 후 받을 수 있게 한다.
+await writeAndWait(escrow.write.setPaused([true, true]), 'escrow.setPaused');
+await writeAndWait(
+  router.write.setServiceEscrow([escrow.address, true]),
+  'router.setServiceEscrow',
+);
 
 const [
   vaultVersion,
-  vaultUsdc,
-  vaultRouter,
-  routerUsdc,
-  routerVault,
-  routerTreasury,
-  routerOwner,
-  facilitatorAllowed,
+  vaultPolicy,
+  stakeConfig,
+  paymentEnabled,
+  registeredRouter,
+  actualSigner,
+  actualCooldown,
 ] = await Promise.all([
   vault.read.VERSION(),
-  vault.read.usdc(),
-  vault.read.router(),
-  router.read.usdc(),
+  vault.read.REVENUE_POLICY(),
+  vault.read.stakeAssetConfigs([token]),
+  vault.read.paymentAssetConfigs([token]),
+  vault.read.routerForToken([token]),
+  vault.read.curationSigner(),
+  vault.read.withdrawalCooldown(),
+]);
+assert.equal(vaultVersion, 3n, 'Vault version');
+assert.equal(vaultPolicy, 2n, 'Vault revenue policy');
+assert.deepEqual(stakeConfig, [true, minStake, maxStake], 'Vault stake configuration');
+assert.equal(paymentEnabled, true, 'Vault payment token enabled');
+assert.equal(
+  getAddress(registeredRouter),
+  getAddress(router.address),
+  'Vault Router proxy',
+);
+assert.equal(getAddress(actualSigner), curationSigner, 'Vault curation signer');
+assert.equal(actualCooldown, cooldown, 'Vault withdrawal cooldown');
+
+const [
+  routerVersion,
+  routerPolicy,
+  routerToken,
+  routerVault,
+  actualTreasury,
+  facilitatorAllowed,
+  escrowAllowed,
+] = await Promise.all([
+  router.read.VERSION(),
+  router.read.REVENUE_POLICY(),
+  router.read.token(),
   router.read.vault(),
   router.read.treasury(),
-  router.read.owner(),
-  router.read.facilitators([facilitatorAddress]),
+  router.read.facilitators([facilitator]),
+  router.read.serviceEscrows([escrow.address]),
 ]);
+assert.equal(routerVersion, 2n, 'Router version');
+assert.equal(routerPolicy, vaultPolicy, 'Router revenue policy');
+assert.equal(getAddress(routerToken), getAddress(token), 'Router payment token');
+assert.equal(getAddress(routerVault), getAddress(vault.address), 'Router Vault');
+assert.equal(getAddress(actualTreasury), treasury, 'Router Treasury');
+assert.equal(facilitatorAllowed, true, 'Router facilitator allowed');
+assert.equal(escrowAllowed, true, 'Router escrow allowed');
 
-if (
-  vaultVersion !== 2n ||
-  vaultUsdc.toLowerCase() !== usdcAddress.toLowerCase() ||
-  vaultRouter.toLowerCase() !== router.address.toLowerCase() ||
-  routerUsdc.toLowerCase() !== usdcAddress.toLowerCase() ||
-  routerVault.toLowerCase() !== vault.address.toLowerCase() ||
-  routerTreasury.toLowerCase() !== treasury.toLowerCase() ||
-  routerOwner.toLowerCase() !== deployerAddress.toLowerCase() ||
-  !facilitatorAllowed
+const [escrowVersion, escrowToken, escrowRouter, depositsPaused, releasesPaused] =
+  await Promise.all([
+    escrow.read.VERSION(),
+    escrow.read.token(),
+    escrow.read.router(),
+    escrow.read.depositsPaused(),
+    escrow.read.releasesPaused(),
+  ]);
+assert.equal(escrowVersion, 1n, 'Escrow version');
+assert.equal(getAddress(escrowToken), getAddress(token), 'Escrow payment token');
+assert.equal(getAddress(escrowRouter), getAddress(router.address), 'Escrow Router proxy');
+assert.equal(depositsPaused, true, 'Escrow deposits paused');
+assert.equal(releasesPaused, true, 'Escrow releases paused');
+
+async function handoffOwnership(
+  label: string,
+  nextOwner: Address,
+  owner: () => Promise<Address>,
+  transfer: (recipient: Address) => Promise<Hex>,
+  pendingOwner: () => Promise<Address>,
 ) {
-  throw new Error('post-deploy proxy/configuration check failed');
+  assert.equal(getAddress(await owner()), deployerAddress, `${label} initial owner`);
+  if (nextOwner === deployerAddress) return;
+  await writeAndWait(transfer(nextOwner), `${label}.transferOwnership`);
+  assert.equal(getAddress(await pendingOwner()), nextOwner, `${label} pending owner`);
+  console.log(`${label} pending owner ${nextOwner} must call acceptOwnership()`);
 }
 
-if (finalVaultOwner.toLowerCase() !== deployerAddress.toLowerCase()) {
-  await writeAndWait(
-    vault.write.transferOwnership([finalVaultOwner]),
-    'vault.transferOwnership (pending)',
-  );
-  console.log('  ! Final vault multisig must call acceptOwnership()');
-}
+await handoffOwnership(
+  'vault',
+  vaultOwner,
+  () => vault.read.owner(),
+  (recipient) => vault.write.transferOwnership([recipient]),
+  () => vault.read.pendingOwner(),
+);
+await handoffOwnership(
+  'router',
+  routerOwner,
+  () => router.read.owner(),
+  (recipient) => router.write.transferOwnership([recipient]),
+  () => router.read.pendingOwner(),
+);
+await handoffOwnership(
+  'escrow',
+  escrowOwner,
+  () => escrow.read.owner(),
+  (recipient) => escrow.write.transferOwnership([recipient]),
+  () => escrow.read.pendingOwner(),
+);
 
-if (finalRouterOwner.toLowerCase() !== deployerAddress.toLowerCase()) {
-  await writeAndWait(
-    router.write.transferOwnership([finalRouterOwner]),
-    'router.transferOwnership (pending)',
-  );
-  console.log('  ! Final router multisig must call acceptOwnership()');
-}
-
-console.log('Post-deploy checks passed ✓');
-console.log('\n--- application configuration ---');
-console.log(`CURATION_VAULT_ADDRESS=${vault.address}`);
-console.log(`ROUTER_ADDRESS=${router.address}`);
-console.log(`ROUTER_IMPLEMENTATION_ADDRESS=${routerImplementation.address}`);
-console.log(`TUSDC_ADDRESS=${usdcAddress}`);
-console.log(`CURATION_SIGNER_ADDRESS=${curationSigner}`);
-console.log(`TREASURY_ADDRESS=${treasury}`);
-console.log(`FACILITATOR_ADDRESS=${facilitatorAddress}`);
+console.log(`Test USDC: ${token}`);
+console.log('Deployment checks passed. Service escrow deposits and releases are paused.');
